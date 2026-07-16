@@ -32,8 +32,8 @@ class Agent:
     def __init__(
         self,
         approval_callback: ApprovalCallback | None = None,
-        max_steps: int = 12,
-        memory_limit: int = 20,
+        max_steps: int = 6,
+        memory_limit: int = 8,
     ):
         self.llm = LLM()
         self.mcp = MCPClient()
@@ -41,6 +41,7 @@ class Agent:
         self.max_steps = max_steps
         self.memory_limit = memory_limit
         self.memory: list[dict[str, Any]] = []
+        self.pending_action: str | None = None
 
     async def connect(self):
         await self.mcp.connect()
@@ -49,6 +50,12 @@ class Agent:
         await self.mcp.close()
 
     async def execute(self, user_query: str) -> str:
+        shortcut_answer = await self._try_shortcut(user_query)
+
+        if shortcut_answer:
+            self._remember(user_query, shortcut_answer)
+            return shortcut_answer
+
         tools = await self.mcp.get_tool_schemas()
         messages = self._build_messages(user_query)
 
@@ -67,6 +74,7 @@ class Agent:
 
             if not tool_calls:
                 answer = assistant_dict.get("content") or ""
+                self._track_pending_action(answer)
                 self._remember(user_query, answer)
                 return answer
 
@@ -76,13 +84,61 @@ class Agent:
                     {
                         "role": "tool",
                         "tool_call_id": tool_call["id"],
-                        "content": tool_result,
+                        "content": self._compact_tool_result(tool_result),
                     }
                 )
 
         answer = "I reached the tool-iteration limit before finishing. Please narrow the request or try again."
         self._remember(user_query, answer)
         return answer
+
+    async def _try_shortcut(self, user_query: str) -> str | None:
+        normalized = user_query.strip().lower()
+
+        wants_commit = any(
+            phrase in normalized
+            for phrase in (
+                "commit new changes",
+                "commit changes",
+                "commit this",
+                "commit it",
+                "yes",
+            )
+        )
+
+        if normalized == "yes" and self.pending_action != "commit":
+            return None
+
+        if not wants_commit:
+            return None
+
+        self.pending_action = None
+        return await self._commit_current_changes()
+
+    async def _commit_current_changes(self) -> str:
+        status = await self._call_text_tool("git_status", {})
+
+        if "Working tree is clean." in status:
+            return "There are no uncommitted changes to commit."
+
+        diff = await self._call_text_tool("git_diff", {"staged": False})
+        stage_result = await self._call_text_tool("git_stage", {"paths": []})
+
+        if stage_result.startswith("Error:"):
+            return f"I could not stage the changes.\n\n{stage_result}"
+
+        staged_diff = await self._call_text_tool("git_diff", {"staged": True})
+        message = self._build_commit_message(status, staged_diff or diff)
+        commit_result = await self._call_text_tool("git_commit", {"message": message})
+
+        return "\n\n".join(
+            [
+                "Commit workflow completed.",
+                status,
+                stage_result,
+                commit_result,
+            ]
+        )
 
     def _build_messages(self, user_query: str) -> list[dict[str, Any]]:
         return [
@@ -101,6 +157,38 @@ class Agent:
 
         if len(self.memory) > self.memory_limit:
             self.memory = self.memory[-self.memory_limit :]
+
+    async def _call_text_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        result = await self.mcp.call_tool(name, arguments)
+        return result.content[0].text if result.content else ""
+
+    def _track_pending_action(self, answer: str):
+        normalized = answer.lower()
+
+        if "would you like" in normalized and "commit" in normalized:
+            self.pending_action = "commit"
+
+    @staticmethod
+    def _compact_tool_result(result: str, limit: int = 1500) -> str:
+        if len(result) <= limit:
+            return result
+
+        return result[:limit] + "\n\n[Tool output truncated to reduce LLM token usage.]"
+
+    @staticmethod
+    def _build_commit_message(status: str, diff: str) -> str:
+        lower_text = f"{status}\n{diff}".lower()
+
+        if "client/agent.py" in lower_text or "client/llm.py" in lower_text:
+            return "fix: improve llm tool workflow"
+
+        if "server/tools/git_tools.py" in lower_text:
+            return "feat: add git workflow tools"
+
+        if "server/tools/docker_tools.py" in lower_text:
+            return "feat: add docker mcp tools"
+
+        return "chore: update project files"
 
     async def _execute_tool_call(self, tool_call: dict[str, Any]) -> str:
         function = tool_call.get("function", {})
