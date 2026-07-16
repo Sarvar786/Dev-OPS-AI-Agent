@@ -53,7 +53,13 @@ class Agent:
         messages = self._build_messages(user_query)
 
         for _ in range(self.max_steps):
-            assistant_message = self.llm.chat(messages, tools=tools)
+            try:
+                assistant_message = self.llm.chat(messages, tools=tools)
+            except Exception as e:
+                answer = f"LLM request failed: {type(e).__name__}: {e}"
+                self._remember(user_query, answer)
+                return answer
+
             assistant_dict = self._message_to_dict(assistant_message)
             tool_calls = assistant_dict.get("tool_calls") or []
 
@@ -70,7 +76,6 @@ class Agent:
                     {
                         "role": "tool",
                         "tool_call_id": tool_call["id"],
-                        "name": tool_call["function"]["name"],
                         "content": tool_result,
                     }
                 )
@@ -141,11 +146,11 @@ class Agent:
     @staticmethod
     def _message_to_dict(message: Any) -> dict[str, Any]:
         if hasattr(message, "model_dump"):
-            data = message.model_dump(exclude_none=True)
+            raw_data = message.model_dump(exclude_none=True)
         elif isinstance(message, dict):
-            data = dict(message)
+            raw_data = dict(message)
         else:
-            data = {
+            raw_data = {
                 "role": getattr(message, "role", "assistant"),
                 "content": getattr(message, "content", ""),
             }
@@ -153,7 +158,43 @@ class Agent:
             tool_calls = getattr(message, "tool_calls", None)
 
             if tool_calls:
-                data["tool_calls"] = tool_calls
+                raw_data["tool_calls"] = tool_calls
 
-        data.setdefault("role", "assistant")
+        data = {
+            "role": raw_data.get("role", "assistant"),
+            "content": raw_data.get("content") or "",
+        }
+
+        tool_calls = raw_data.get("tool_calls") or []
+
+        if tool_calls:
+            data["tool_calls"] = [
+                Agent._normalize_tool_call(tool_call)
+                for tool_call in tool_calls
+            ]
+
+            if not data["content"]:
+                data["content"] = None
+
         return data
+
+    @staticmethod
+    def _normalize_tool_call(tool_call: Any) -> dict[str, Any]:
+        if hasattr(tool_call, "model_dump"):
+            tool_call = tool_call.model_dump(exclude_none=True)
+        elif not isinstance(tool_call, dict):
+            tool_call = dict(tool_call)
+
+        function = tool_call.get("function", {})
+
+        if hasattr(function, "model_dump"):
+            function = function.model_dump(exclude_none=True)
+
+        return {
+            "id": tool_call.get("id"),
+            "type": tool_call.get("type", "function"),
+            "function": {
+                "name": function.get("name"),
+                "arguments": function.get("arguments") or "{}",
+            },
+        }

@@ -19,6 +19,7 @@ class LLM:
             "model": self.model,
             "api_key": self.api_key,
             "messages": messages,
+            "drop_params": True,
         }
 
         if tools:
