@@ -95,6 +95,53 @@ class Agent:
     async def _try_shortcut(self, user_query: str) -> str | None:
         normalized = user_query.strip().lower()
 
+        if normalized in {
+            "pwd",
+            "current directory",
+            "what is current directory",
+            "what is the current directory",
+            "where am i",
+        }:
+            return await self._call_text_tool("pwd", {})
+
+        if normalized in {
+            "git status",
+            "what is git status",
+            "what's git status",
+            "status",
+            "complete status",
+            "give complete status",
+            "what changed",
+            "what are new changes",
+            "what are uncommitted changes",
+            "what are new changes which didnt commited",
+            "what are new changes which didn't committed",
+        }:
+            return await self._call_text_tool("git_status", {})
+
+        if normalized in {
+            "ls",
+            "list files",
+            "show files",
+            "what files are here",
+        }:
+            return await self._call_text_tool("ls", {"path": "."})
+
+        wants_push = any(
+            phrase in normalized
+            for phrase in (
+                "push to github",
+                "push it to github",
+                "push the entire folder to github",
+                "push entire folder to github",
+                "push changes",
+                "git push",
+            )
+        )
+
+        if wants_push:
+            return await self._push_current_branch()
+
         wants_commit = any(
             phrase in normalized
             for phrase in (
@@ -114,6 +161,27 @@ class Agent:
 
         self.pending_action = None
         return await self._commit_current_changes()
+
+    async def _push_current_branch(self) -> str:
+        status = await self._call_text_tool("git_status", {})
+        outputs = []
+
+        if "Working tree is clean." not in status:
+            outputs.append(await self._commit_current_changes())
+
+        remote_info = await self._call_text_tool("git_remote_info", {})
+        outputs.append(remote_info)
+
+        approved = await self._approve_push("git_push", {"remote": "origin", "branch": None})
+
+        if not approved:
+            outputs.append("Push cancelled: human approval was not granted.")
+            return "\n\n".join(outputs)
+
+        push_result = await self._call_text_tool("git_push", {"remote": "origin", "branch": None})
+        outputs.append(push_result)
+
+        return "\n\n".join(outputs)
 
     async def _commit_current_changes(self) -> str:
         status = await self._call_text_tool("git_status", {})
